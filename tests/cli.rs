@@ -54,9 +54,9 @@ fn emits_json() {
 }
 
 #[test]
-fn invalid_expression_exits_with_2() {
+fn invalid_expression_exits_with_1() {
     let out = calc(&["2+"]);
-    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(out.status.code(), Some(1));
     assert!(out.stdout.is_empty());
     assert!(String::from_utf8_lossy(&out.stderr).contains("unexpected end of expression"));
 }
@@ -69,10 +69,40 @@ fn reads_piped_stdin() {
 }
 
 #[test]
+fn strips_a_utf8_bom_from_stdin() {
+    let out = calc_with_stdin(&[], b"\xef\xbb\xbf6 * 7\n");
+    assert!(out.status.success());
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "42\n");
+}
+
+#[test]
+fn config_errors_are_runtime_failures() {
+    let dir = std::env::temp_dir().join(format!(
+        "calc-config-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.subsec_nanos())
+            .unwrap_or(0)
+    ));
+    std::fs::create_dir_all(dir.join("calc")).unwrap();
+    std::fs::write(dir.join("calc/config.toml"), "precision = 99").unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_calc"))
+        .arg("1")
+        .env("XDG_CONFIG_HOME", &dir)
+        .stdin(Stdio::null())
+        .output()
+        .expect("failed to run calc");
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("precision"));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn rejects_excessive_nesting_without_crashing() {
     let expression = format!("{}1{}", "(".repeat(4096), ")".repeat(4096));
     let out = calc(&["--", &expression]);
-    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(out.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&out.stderr).contains("nesting exceeds 256 levels"));
 }
 

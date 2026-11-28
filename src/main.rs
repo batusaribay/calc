@@ -11,7 +11,8 @@ const MAX_NESTING: usize = 256;
 const MAX_STDIN_BYTES: u64 = 1024 * 1024;
 
 const EXIT_OK: u8 = 0;
-const EXIT_ERROR: u8 = 2;
+const EXIT_FAILURE: u8 = 1;
+const EXIT_USAGE: u8 = 2;
 
 fn main() -> ExitCode {
     ExitCode::from(run())
@@ -34,13 +35,13 @@ fn run() -> u8 {
     if opts.expression.is_none() && io::stdin().is_terminal() {
         return match print_help() {
             Ok(()) => EXIT_OK,
-            Err(msg) => usage_error(&msg),
+            Err(msg) => runtime_error(&msg),
         };
     }
 
     let config = match config::load() {
         Ok(config) => config,
-        Err(msg) => return usage_error(&msg),
+        Err(msg) => return runtime_error(&msg),
     };
     let precision = opts
         .precision
@@ -49,7 +50,8 @@ fn run() -> u8 {
 
     let source = match resolve_expression(&opts) {
         Ok(source) => source,
-        Err(msg) => return usage_error(&msg),
+        Err(InputError::Usage(msg)) => return usage_error(&msg),
+        Err(InputError::Runtime(msg)) => return runtime_error(&msg),
     };
 
     match evaluate(&source) {
@@ -67,7 +69,7 @@ fn run() -> u8 {
             };
             match emit(&line) {
                 Ok(()) => EXIT_OK,
-                Err(msg) => usage_error(&msg),
+                Err(msg) => runtime_error(&msg),
             }
         }
         Err(err) => {
@@ -79,19 +81,36 @@ fn run() -> u8 {
                     json_string(&msg)
                 );
                 if let Err(write_err) = emit(&line) {
-                    return usage_error(&write_err);
+                    return runtime_error(&write_err);
                 }
             } else {
-                eprintln!("calc: {source}: {msg}");
+                eprintln!("calc: {}: {msg}", printable(&source));
             }
-            EXIT_ERROR
+            EXIT_FAILURE
         }
     }
 }
 
 fn usage_error(msg: &str) -> u8 {
     eprintln!("calc: {msg}");
-    EXIT_ERROR
+    EXIT_USAGE
+}
+
+fn printable(text: &str) -> String {
+    text.chars()
+        .map(|character| {
+            if character.is_control() {
+                ' '
+            } else {
+                character
+            }
+        })
+        .collect()
+}
+
+fn runtime_error(msg: &str) -> u8 {
+    eprintln!("calc: {msg}");
+    EXIT_FAILURE
 }
 
 struct Options {
@@ -159,7 +178,12 @@ fn parse_precision(value: &str) -> Result<usize, String> {
     }
 }
 
-fn resolve_expression(opts: &Options) -> Result<String, String> {
+enum InputError {
+    Usage(String),
+    Runtime(String),
+}
+
+fn resolve_expression(opts: &Options) -> Result<String, InputError> {
     if let Some(expression) = &opts.expression {
         if expression.trim() == "-" {
             return read_stdin();
@@ -170,28 +194,30 @@ fn resolve_expression(opts: &Options) -> Result<String, String> {
     }
 
     if io::stdin().is_terminal() {
-        return Err("no expression given (try `calc --help`)".into());
+        return Err(InputError::Usage(
+            "no expression given (try `calc --help`)".into(),
+        ));
     }
 
     read_stdin()
 }
 
-fn read_stdin() -> Result<String, String> {
+fn read_stdin() -> Result<String, InputError> {
     let mut input = String::new();
     io::stdin()
         .lock()
         .take(MAX_STDIN_BYTES + 1)
         .read_to_string(&mut input)
-        .map_err(|e| format!("cannot read stdin: {e}"))?;
+        .map_err(|e| InputError::Runtime(format!("cannot read stdin: {e}")))?;
 
     if input.len() as u64 > MAX_STDIN_BYTES {
-        return Err(format!(
+        return Err(InputError::Usage(format!(
             "expression exceeds the {MAX_STDIN_BYTES}-byte stdin limit"
-        ));
+        )));
     }
-    let input = input.trim();
+    let input = input.trim_start_matches('\u{feff}').trim();
     if input.is_empty() {
-        return Err("empty expression".into());
+        return Err(InputError::Usage("empty expression".into()));
     }
     Ok(input.to_string())
 }
@@ -206,7 +232,7 @@ fn emit(line: &str) -> Result<(), String> {
 }
 
 fn print_help() -> Result<(), String> {
-    emit(
+    emit(&format!(
         "\
 A Rust CLI to evaluate arithmetic expressions
 
@@ -239,8 +265,8 @@ Numbers:
   Decimal, scientific notation, and _ separators: 3.5, 1e-3, 1_000
 
 Exit codes:
-  0 success, 2 invalid expression or usage error",
-    )
+  0 success, 1 evaluation failed, 2 usage error",
+    ))
 }
 
 #[derive(Debug, Clone, PartialEq)]
