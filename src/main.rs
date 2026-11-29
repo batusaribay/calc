@@ -262,10 +262,7 @@ Constants:
   pi e tau
 
 Numbers:
-  Decimal, scientific notation, and _ separators: 3.5, 1e-3, 1_000
-
-Exit codes:
-  0 success, 1 evaluation failed, 2 usage error",
+  Decimal, scientific notation, and _ separators: 3.5, 1e-3, 1_000",
     ))
 }
 
