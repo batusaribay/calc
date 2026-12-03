@@ -3,7 +3,7 @@ name = "calc"
 version = "0.2.0"
 edition = "2024"
 rust-version = "1.88"
-description = "A Rust CLI to evaluate arithmetic expressions"
+description = "A Rust CLI to evaluate expressions"
 license = "MIT"
 repository = "https://github.com/batusaribay/calc"
 

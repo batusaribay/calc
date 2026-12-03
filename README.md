@@ -1,6 +1,6 @@
 # calc
 
-A Rust CLI to evaluate arithmetic expressions
+A Rust CLI to evaluate expressions
 
 ![calc in a terminal](preview.png)
 
