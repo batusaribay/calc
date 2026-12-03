@@ -9,6 +9,8 @@ const DEFAULT_PRECISION: usize = 12;
 const MAX_PRECISION: usize = 15;
 const MAX_NESTING: usize = 256;
 const MAX_STDIN_BYTES: u64 = 1024 * 1024;
+const I64_MIN_F: f64 = -9_223_372_036_854_775_808.0;
+const I64_MAX_EXCLUSIVE: f64 = 9_223_372_036_854_775_808.0;
 
 const EXIT_OK: u8 = 0;
 const EXIT_FAILURE: u8 = 1;
@@ -32,7 +34,7 @@ fn run() -> u8 {
         Ok(None) => return EXIT_OK,
         Err(msg) => return usage_error(&msg),
     };
-    if opts.expression.is_none() && io::stdin().is_terminal() {
+    if !opts.each && opts.expression.is_none() && io::stdin().is_terminal() {
         return match print_help() {
             Ok(()) => EXIT_OK,
             Err(msg) => runtime_error(&msg),
@@ -48,6 +50,10 @@ fn run() -> u8 {
         .or(config.precision)
         .unwrap_or(DEFAULT_PRECISION);
 
+    if opts.each {
+        return run_each(&opts, precision);
+    }
+
     let source = match resolve_expression(&opts) {
         Ok(source) => source,
         Err(InputError::Usage(msg)) => return usage_error(&msg),
@@ -55,39 +61,100 @@ fn run() -> u8 {
     };
 
     match evaluate(&source) {
-        Ok(value) => {
-            let display = format_number(value, precision);
-            let line = if opts.json {
-                format!(
-                    "{{\"expression\":{},\"value\":{},\"display\":{}}}",
-                    json_string(&source),
-                    json_number(value),
-                    json_string(&display)
-                )
-            } else {
-                display
-            };
-            match emit(&line) {
+        Ok(value) => match result_line(&source, value, precision, &opts) {
+            Ok(line) => match emit(&line) {
                 Ok(()) => EXIT_OK,
                 Err(msg) => runtime_error(&msg),
-            }
+            },
+            Err(msg) => runtime_error(&format!("{}: {msg}", printable(&source))),
+        },
+        Err(err) => report_error(&source, &err.message(&source), opts.json),
+    }
+}
+
+fn result_line(
+    source: &str,
+    value: f64,
+    precision: usize,
+    opts: &Options,
+) -> Result<String, String> {
+    let display = format_result(value, precision, opts.base)?;
+    Ok(if opts.json {
+        format!(
+            "{{\"expression\":{},\"value\":{},\"display\":{}}}",
+            json_string(source),
+            json_number(value),
+            json_string(&display)
+        )
+    } else {
+        display
+    })
+}
+
+fn error_line(source: &str, msg: &str, json: bool) -> String {
+    if json {
+        format!(
+            "{{\"expression\":{},\"error\":{}}}",
+            json_string(source),
+            json_string(msg)
+        )
+    } else {
+        String::new()
+    }
+}
+
+fn report_error(source: &str, msg: &str, json: bool) -> u8 {
+    if json {
+        if let Err(write_err) = emit(&error_line(source, msg, json)) {
+            return runtime_error(&write_err);
         }
-        Err(err) => {
-            let msg = err.message(&source);
-            if opts.json {
-                let line = format!(
-                    "{{\"expression\":{},\"error\":{}}}",
-                    json_string(&source),
-                    json_string(&msg)
-                );
-                if let Err(write_err) = emit(&line) {
+    } else {
+        eprintln!("calc: {}: {msg}", printable(source));
+    }
+    EXIT_FAILURE
+}
+
+fn run_each(opts: &Options, precision: usize) -> u8 {
+    let input = match read_stdin_raw() {
+        Ok(input) => input,
+        Err(InputError::Usage(msg)) => return usage_error(&msg),
+        Err(InputError::Runtime(msg)) => return runtime_error(&msg),
+    };
+
+    let mut failed = false;
+    for (index, line) in input.lines().enumerate() {
+        let source = line.trim();
+        if source.is_empty() {
+            continue;
+        }
+        let outcome = match evaluate(source) {
+            Ok(value) => result_line(source, value, precision, opts),
+            Err(err) => Err(err.message(source)),
+        };
+        match outcome {
+            Ok(line) => {
+                if let Err(msg) = emit(&line) {
+                    return runtime_error(&msg);
+                }
+            }
+            Err(msg) => {
+                failed = true;
+                if let Err(write_err) = report_line_error(index + 1, source, &msg, opts.json) {
                     return runtime_error(&write_err);
                 }
-            } else {
-                eprintln!("calc: {}: {msg}", printable(&source));
             }
-            EXIT_FAILURE
         }
+    }
+
+    if failed { EXIT_FAILURE } else { EXIT_OK }
+}
+
+fn report_line_error(number: usize, source: &str, msg: &str, json: bool) -> Result<(), String> {
+    if json {
+        emit(&error_line(source, msg, json))
+    } else {
+        eprintln!("calc: line {number}: {msg}");
+        Ok(())
     }
 }
 
@@ -116,12 +183,16 @@ fn runtime_error(msg: &str) -> u8 {
 struct Options {
     json: bool,
     precision: Option<usize>,
+    base: Option<u32>,
+    each: bool,
     expression: Option<String>,
 }
 
 fn parse_args(args: Vec<String>) -> Result<Option<Options>, String> {
     let mut json = false;
     let mut precision = None;
+    let mut base = None;
+    let mut each = false;
     let mut parts: Vec<String> = Vec::new();
     let mut args = args.into_iter();
 
@@ -136,9 +207,14 @@ fn parse_args(args: Vec<String>) -> Result<Option<Options>, String> {
                 return Ok(None);
             }
             "-j" | "--json" => json = true,
+            "--each" => each = true,
             "-p" | "--precision" => match args.next() {
                 Some(value) => precision = Some(parse_precision(&value)?),
                 None => return Err("option `--precision` requires a value".into()),
+            },
+            "-b" | "--base" => match args.next() {
+                Some(value) => base = Some(parse_base(&value)?),
+                None => return Err("option `--base` requires a value".into()),
             },
             "--" => {
                 parts.extend(args);
@@ -147,6 +223,8 @@ fn parse_args(args: Vec<String>) -> Result<Option<Options>, String> {
             _ => {
                 if let Some(value) = arg.strip_prefix("--precision=") {
                     precision = Some(parse_precision(value)?);
+                } else if let Some(value) = arg.strip_prefix("--base=") {
+                    base = Some(parse_base(value)?);
                 } else if let Some(value) = arg.strip_prefix("-p") {
                     precision = Some(parse_precision(value)?);
                 } else if arg.starts_with("--") {
@@ -158,15 +236,33 @@ fn parse_args(args: Vec<String>) -> Result<Option<Options>, String> {
         }
     }
 
+    if each && !parts.is_empty() {
+        return Err("`--each` reads expressions from stdin and takes no expression".into());
+    }
+    if base.is_some() && json {
+        return Err("`--base` cannot be combined with `--json`".into());
+    }
+
     Ok(Some(Options {
         json,
         precision,
+        base,
+        each,
         expression: if parts.is_empty() {
             None
         } else {
             Some(parts.join(" "))
         },
     }))
+}
+
+fn parse_base(value: &str) -> Result<u32, String> {
+    match value.parse::<u32>() {
+        Ok(n) if (2..=36).contains(&n) => Ok(n),
+        _ => Err(format!(
+            "invalid base `{value}`: expected an integer from 2 to 36"
+        )),
+    }
 }
 
 fn parse_precision(value: &str) -> Result<usize, String> {
@@ -203,6 +299,15 @@ fn resolve_expression(opts: &Options) -> Result<String, InputError> {
 }
 
 fn read_stdin() -> Result<String, InputError> {
+    let input = read_stdin_raw()?;
+    let input = input.trim();
+    if input.is_empty() {
+        return Err(InputError::Usage("empty expression".into()));
+    }
+    Ok(input.to_string())
+}
+
+fn read_stdin_raw() -> Result<String, InputError> {
     let mut input = String::new();
     io::stdin()
         .lock()
@@ -212,14 +317,10 @@ fn read_stdin() -> Result<String, InputError> {
 
     if input.len() as u64 > MAX_STDIN_BYTES {
         return Err(InputError::Usage(format!(
-            "expression exceeds the {MAX_STDIN_BYTES}-byte stdin limit"
+            "input exceeds the {MAX_STDIN_BYTES}-byte stdin limit"
         )));
     }
-    let input = input.trim_start_matches('\u{feff}').trim();
-    if input.is_empty() {
-        return Err(InputError::Usage("empty expression".into()));
-    }
-    Ok(input.to_string())
+    Ok(input.trim_start_matches('\u{feff}').to_string())
 }
 
 fn emit(line: &str) -> Result<(), String> {
@@ -240,6 +341,7 @@ Usage:
   calc [OPTIONS] <EXPRESSION>...
   calc [OPTIONS] -
   ... | calc [OPTIONS]
+  ... | calc --each
 
 Arguments:
   <EXPRESSION>  Arithmetic expression; multiple arguments are joined with spaces
@@ -247,22 +349,26 @@ Arguments:
 Options:
   -j, --json            Print a JSON object instead of plain text
   -p, --precision <N>   Decimal places for output, 0-15 [default: {DEFAULT_PRECISION}]
+  -b, --base <N>        Print integer results in base 2-36
+      --each            Evaluate one expression per stdin line
   -h, --help            Print help
   -V, --version         Print version
 
 Operators:
-  +  -  *  /  %  ^  ( )
-  % is modulo, ^ is exponentiation
+  +  -  *  /  %  ^  ( )  **
+  % is modulo, ^ and ** are exponentiation
 
 Functions:
-  sqrt cbrt abs ln log log2 exp sin cos tan asin acos atan
+  sqrt cbrt abs ln log log2 exp sin cos tan asin acos atan hypot
   floor ceil round trunc sign pow atan2 min max
+  gcd lcm fact band bor bxor bnot shl shr
 
 Constants:
   pi e tau
 
 Numbers:
-  Decimal, scientific notation, and _ separators: 3.5, 1e-3, 1_000",
+  Decimal, scientific notation, and _ separators: 3.5, 1e-3, 1_000
+  Base prefixes: 0xff, 0o17, 0b1010",
     ))
 }
 
@@ -315,6 +421,41 @@ fn lex(source: &str) -> Result<Vec<(Token, usize)>, Error> {
             b' ' | b'\t' | b'\r' | b'\n' => i += 1,
             b'0'..=b'9' | b'.' => {
                 let start = i;
+                if bytes[i] == b'0'
+                    && let Some(radix) = bytes.get(i + 1).and_then(|byte| radix_prefix(*byte))
+                {
+                    i += 2;
+                    let digits_start = i;
+                    let mut value = 0.0;
+                    let mut digits = 0;
+                    while i < bytes.len() {
+                        if bytes[i] == b'_' {
+                            i += 1;
+                            continue;
+                        }
+                        let Some(digit) = radix_digit(bytes[i], radix) else {
+                            break;
+                        };
+                        value = value * radix as f64 + digit as f64;
+                        digits += 1;
+                        i += 1;
+                    }
+                    if digits == 0 {
+                        return Err(Error::new(
+                            format!("invalid base-{radix} number `{}`", &source[start..i]),
+                            start,
+                        ));
+                    }
+                    let literal = &source[digits_start..i];
+                    if !valid_radix_separators(literal, radix) {
+                        return Err(Error::new(
+                            format!("invalid number `{literal}`"),
+                            digits_start,
+                        ));
+                    }
+                    tokens.push((Token::Number(value), start));
+                    continue;
+                }
                 let mut number = String::new();
 
                 while i < bytes.len() {
@@ -380,8 +521,13 @@ fn lex(source: &str) -> Result<Vec<(Token, usize)>, Error> {
                 i += 1;
             }
             b'*' => {
-                tokens.push((Token::Star, i));
-                i += 1;
+                if bytes.get(i + 1) == Some(&b'*') {
+                    tokens.push((Token::Caret, i));
+                    i += 2;
+                } else {
+                    tokens.push((Token::Star, i));
+                    i += 1;
+                }
             }
             b'/' => {
                 tokens.push((Token::Slash, i));
@@ -426,6 +572,30 @@ fn valid_separators(literal: &str) -> bool {
                 && bytes[index - 1].is_ascii_digit()
                 && bytes[index + 1].is_ascii_digit())
     })
+}
+
+fn valid_radix_separators(literal: &str, radix: u32) -> bool {
+    let bytes = literal.as_bytes();
+    bytes.iter().enumerate().all(|(index, byte)| {
+        *byte != b'_'
+            || (index > 0
+                && index + 1 < bytes.len()
+                && radix_digit(bytes[index - 1], radix).is_some()
+                && radix_digit(bytes[index + 1], radix).is_some())
+    })
+}
+
+fn radix_prefix(byte: u8) -> Option<u32> {
+    match byte {
+        b'x' | b'X' => Some(16),
+        b'o' | b'O' => Some(8),
+        b'b' | b'B' => Some(2),
+        _ => None,
+    }
+}
+
+fn radix_digit(byte: u8, radix: u32) -> Option<u32> {
+    (byte as char).to_digit(radix)
 }
 
 fn evaluate(source: &str) -> Result<f64, Error> {
@@ -614,19 +784,21 @@ fn constant(name: &str, pos: usize) -> Result<f64, Error> {
     }
 }
 
+fn arity(name: &str, expected: usize, got: usize, pos: usize) -> Error {
+    let plural = if expected == 1 { "" } else { "s" };
+    Error::new(
+        format!("`{name}` takes {expected} argument{plural}, got {got}"),
+        pos,
+    )
+}
+
 fn call(name: &str, args: &[f64], pos: usize) -> Result<f64, Error> {
     let check = |expected: usize| -> Result<(), Error> {
         if args.len() == expected {
-            return Ok(());
+            Ok(())
+        } else {
+            Err(arity(name, expected, args.len(), pos))
         }
-        let plural = if expected == 1 { "" } else { "s" };
-        Err(Error::new(
-            format!(
-                "`{name}` takes {expected} argument{plural}, got {}",
-                args.len()
-            ),
-            pos,
-        ))
     };
     let one = |f: fn(f64) -> f64| -> Result<f64, Error> {
         check(1)?;
@@ -655,13 +827,132 @@ fn call(name: &str, args: &[f64], pos: usize) -> Result<f64, Error> {
         "ceil" => one(f64::ceil),
         "round" => one(f64::round),
         "trunc" => one(f64::trunc),
-        "sign" => one(f64::signum),
+        "sign" => one(|value| if value == 0.0 { 0.0 } else { value.signum() }),
         "pow" => two(f64::powf),
         "atan2" => two(f64::atan2),
-        "min" => two(f64::min),
-        "max" => two(f64::max),
+        "hypot" => two(f64::hypot),
+        "min" => extremum(name, args, pos, true),
+        "max" => extremum(name, args, pos, false),
+        "gcd" => {
+            let values = integers(name, args, pos, 2)?;
+            Ok(gcd(values[0], values[1]) as f64)
+        }
+        "lcm" => {
+            let values = integers(name, args, pos, 2)?;
+            lcm(values[0], values[1])
+                .map(|value| value as f64)
+                .ok_or_else(|| {
+                    Error::new(
+                        format!("`lcm` overflows for {} and {}", values[0], values[1]),
+                        pos,
+                    )
+                })
+        }
+        "fact" => {
+            let values = integers(name, args, pos, 1)?;
+            factorial(values[0])
+                .ok_or_else(|| Error::new("`fact` takes an integer from 0 to 170", pos))
+        }
+        "bnot" => {
+            let values = integers(name, args, pos, 1)?;
+            Ok((!values[0]) as f64)
+        }
+        "band" | "bor" | "bxor" | "shl" | "shr" => bitwise(name, args, pos),
         _ => Err(Error::new(format!("unknown function `{name}`"), pos)),
     }
+}
+
+fn extremum(name: &str, args: &[f64], pos: usize, minimum: bool) -> Result<f64, Error> {
+    let Some((first, rest)) = args.split_first() else {
+        return Err(Error::new(
+            format!("`{name}` takes at least 1 argument"),
+            pos,
+        ));
+    };
+    let mut value = *first;
+    for argument in rest {
+        value = if minimum {
+            value.min(*argument)
+        } else {
+            value.max(*argument)
+        };
+    }
+    Ok(value)
+}
+
+fn integers(name: &str, args: &[f64], pos: usize, expected: usize) -> Result<Vec<i64>, Error> {
+    if args.len() != expected {
+        return Err(arity(name, expected, args.len(), pos));
+    }
+    args.iter()
+        .map(|value| integer(name, *value, pos))
+        .collect()
+}
+
+fn integer(name: &str, value: f64, pos: usize) -> Result<i64, Error> {
+    if value.is_finite() && value.fract() == 0.0 && (I64_MIN_F..I64_MAX_EXCLUSIVE).contains(&value)
+    {
+        Ok(value as i64)
+    } else {
+        Err(Error::new(
+            format!("`{name}` takes integer arguments, got {value}"),
+            pos,
+        ))
+    }
+}
+
+fn bitwise(name: &str, args: &[f64], pos: usize) -> Result<f64, Error> {
+    let values = integers(name, args, pos, 2)?;
+    let (left, right) = (values[0], values[1]);
+    let result = match name {
+        "band" => left & right,
+        "bor" => left | right,
+        "bxor" => left ^ right,
+        "shl" => left.wrapping_shl(shift_amount(name, right, pos)?),
+        "shr" => left.wrapping_shr(shift_amount(name, right, pos)?),
+        _ => unreachable!("bitwise handles a fixed set of names"),
+    };
+    Ok(result as f64)
+}
+
+fn shift_amount(name: &str, value: i64, pos: usize) -> Result<u32, Error> {
+    if (0..64).contains(&value) {
+        Ok(value as u32)
+    } else {
+        Err(Error::new(
+            format!("`{name}` shift must be from 0 to 63"),
+            pos,
+        ))
+    }
+}
+
+fn gcd(left: i64, right: i64) -> u64 {
+    let mut left = left.unsigned_abs();
+    let mut right = right.unsigned_abs();
+    while right != 0 {
+        let remainder = left % right;
+        left = right;
+        right = remainder;
+    }
+    left
+}
+
+fn lcm(left: i64, right: i64) -> Option<u64> {
+    if left == 0 || right == 0 {
+        return Some(0);
+    }
+    (left.unsigned_abs() / gcd(left, right)).checked_mul(right.unsigned_abs())
+}
+
+fn factorial(value: i64) -> Option<f64> {
+    if !(0..=170).contains(&value) {
+        return None;
+    }
+    let mut result = 1.0;
+    for number in 1..=value {
+        result *= number as f64;
+    }
+    Some(result)
 }
 
 fn format_number(value: f64, precision: usize) -> String {
@@ -697,6 +988,50 @@ fn format_number(value: f64, precision: usize) -> String {
         text = "0".into();
     }
     text
+}
+
+fn format_result(value: f64, precision: usize, base: Option<u32>) -> Result<String, String> {
+    match base {
+        Some(base) => format_integer(value, base),
+        None => Ok(format_number(value, precision)),
+    }
+}
+
+fn format_integer(value: f64, base: u32) -> Result<String, String> {
+    if !value.is_finite() || value.fract() != 0.0 {
+        return Err(format!(
+            "cannot print {value} in base {base}: not an integer"
+        ));
+    }
+    if !(I64_MIN_F..I64_MAX_EXCLUSIVE).contains(&value) {
+        return Err(format!("cannot print {value} in base {base}: out of range"));
+    }
+    if value == 0.0 {
+        return Ok("0".into());
+    }
+
+    let digits = b"0123456789abcdefghijklmnopqrstuvwxyz";
+    let number = value as i64;
+    let mut magnitude = number.unsigned_abs();
+    let mut reversed = String::new();
+    while magnitude > 0 {
+        reversed.push(digits[(magnitude % base as u64) as usize] as char);
+        magnitude /= base as u64;
+    }
+
+    let prefix = match base {
+        2 => "0b",
+        8 => "0o",
+        16 => "0x",
+        _ => "",
+    };
+    let mut text = String::with_capacity(prefix.len() + reversed.len() + 1);
+    if number < 0 {
+        text.push('-');
+    }
+    text.push_str(prefix);
+    text.extend(reversed.chars().rev());
+    Ok(text)
 }
 
 fn trim_exponent(text: String) -> String {
@@ -772,6 +1107,26 @@ mod tests {
     }
 
     #[test]
+    fn base_literals() {
+        assert_eq!(eval("0xff"), 255.0);
+        assert_eq!(eval("0XFF"), 255.0);
+        assert_eq!(eval("0o17"), 15.0);
+        assert_eq!(eval("0b1010"), 10.0);
+        assert_eq!(eval("0xff_ff"), 65_535.0);
+        assert_eq!(eval("0b1_0 + 1"), 3.0);
+        assert_eq!(eval("0x0"), 0.0);
+        for source in ["0x", "0b", "0o", "0x_1", "0x1_"] {
+            assert!(evaluate(source).is_err(), "accepted {source}");
+        }
+    }
+
+    #[test]
+    fn double_star_is_exponentiation() {
+        assert_eq!(eval("2**10"), 1024.0);
+        assert_eq!(eval("2**3**2"), 512.0);
+    }
+
+    #[test]
     fn rejects_misplaced_numeric_separators() {
         for source in ["1__0", "1_", "1_.0", "1._0", "1e_2", "1e2_", "1e2__3"] {
             assert!(evaluate(source).is_err(), "accepted {source}");
@@ -799,6 +1154,50 @@ mod tests {
         assert_eq!(eval("max(2, 5) - abs(-3)"), 2.0);
         assert!((eval("pi") - std::f64::consts::PI).abs() < 1e-15);
         assert_eq!(eval("pow(2, 10)"), 1024.0);
+        assert_eq!(eval("hypot(3, 4)"), 5.0);
+    }
+
+    #[test]
+    fn sign_of_zero_is_zero() {
+        assert_eq!(eval("sign(0)"), 0.0);
+        assert_eq!(eval("sign(-0)"), 0.0);
+        assert_eq!(eval("sign(5)"), 1.0);
+        assert_eq!(eval("sign(-5)"), -1.0);
+        assert!(eval("sign(0/0)").is_nan());
+    }
+
+    #[test]
+    fn min_and_max_take_any_number_of_arguments() {
+        assert_eq!(eval("min(4, 1, 9, 2)"), 1.0);
+        assert_eq!(eval("max(4, 1, 9, 2)"), 9.0);
+        assert_eq!(eval("min(3)"), 3.0);
+        for source in ["min()", "max()"] {
+            assert!(evaluate(source).is_err(), "accepted {source}");
+        }
+    }
+
+    #[test]
+    fn integer_helpers() {
+        assert_eq!(eval("gcd(48, 18)"), 6.0);
+        assert_eq!(eval("gcd(-48, 18)"), 6.0);
+        assert_eq!(eval("lcm(4, 6)"), 12.0);
+        assert_eq!(eval("lcm(0, 6)"), 0.0);
+        assert_eq!(eval("fact(0)"), 1.0);
+        assert_eq!(eval("fact(10)"), 3_628_800.0);
+        assert!(evaluate("fact(171)").is_err());
+        assert!(evaluate("gcd(1.5, 2)").is_err());
+    }
+
+    #[test]
+    fn bitwise_helpers_use_integers() {
+        assert_eq!(eval("band(12, 10)"), 8.0);
+        assert_eq!(eval("bor(12, 10)"), 14.0);
+        assert_eq!(eval("bxor(12, 10)"), 6.0);
+        assert_eq!(eval("bnot(0)"), -1.0);
+        assert_eq!(eval("shl(1, 10)"), 1024.0);
+        assert_eq!(eval("shr(8, 1)"), 4.0);
+        assert!(evaluate("band(1.5, 2)").is_err());
+        assert!(evaluate("shl(1, 64)").is_err());
     }
 
     #[test]
@@ -843,5 +1242,19 @@ mod tests {
     fn json_escapes_special_characters() {
         assert_eq!(json_string("a\"b\\c\n"), "\"a\\\"b\\\\c\\n\"");
         assert_eq!(json_number(f64::INFINITY), "null");
+    }
+
+    #[test]
+    fn base_output_formats_integers() {
+        assert_eq!(format_integer(255.0, 16).unwrap(), "0xff");
+        assert_eq!(format_integer(-255.0, 16).unwrap(), "-0xff");
+        assert_eq!(format_integer(5.0, 2).unwrap(), "0b101");
+        assert_eq!(format_integer(15.0, 8).unwrap(), "0o17");
+        assert_eq!(format_integer(35.0, 36).unwrap(), "z");
+        assert_eq!(format_integer(255.0, 10).unwrap(), "255");
+        assert_eq!(format_integer(0.0, 16).unwrap(), "0");
+        assert!(format_integer(1.5, 16).is_err());
+        assert!(format_integer(f64::INFINITY, 16).is_err());
+        assert!(format_integer(1e20, 16).is_err());
     }
 }
