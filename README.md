@@ -21,16 +21,24 @@ no AST or intermediate allocation. Precedence follows standard rules: `^`
 binary `+` and `-`, with parentheses to override. Function calls take
 comma-separated arguments and constants are identifiers.
 
+Operators are `+ - * / % ^ ** ( )` and functions are `sqrt cbrt abs ln log log2
+exp sin cos tan asin acos atan hypot floor ceil round trunc sign pow atan2 min
+max gcd lcm fact band bor bxor bnot shl shr`. Constants are `pi`, `e`, and
+`tau`.
+
 Results use IEEE-754 double precision throughout. Output is rounded to 12
 decimal places by default, trailing zeros are removed, and very large or very
 small magnitudes switch to scientific notation, so `0.1 + 0.2` prints `0.3`
 instead of `0.30000000000000004`. Pass `--precision` to change the number of
 decimal places.
 
+With `--json`, a result has `expression`, `value`, and `display`, and a failure
+has `expression` and `error`.
+
 Numbers accept decimal, scientific, and `0x`, `0o`, `0b` forms, with `_`
-separators between digits. Integer results can be printed in another base with
-`--base`, from 2 to 36; bases 2, 8, and 16 add a prefix so the output can be
-pasted back in.
+separators between digits, as in `1_000`, `1e-3`, `0xff`, or `1e1_0`. Integer
+results can be printed in another base with `--base`, from 2 to 36; bases 2, 8,
+and 16 add a prefix so the output can be pasted back in.
 
 `--each` reads one expression per line from stdin and prints one result per
 line, which makes batch work possible without a shell loop. Empty lines are
@@ -61,17 +69,6 @@ Options:
   -V, --version         Print version
 ```
 
-Operators are `+ - * / % ^ ** ( )` and functions are `sqrt cbrt abs ln log log2
-exp sin cos tan asin acos atan hypot floor ceil round trunc sign pow atan2 min
-max gcd lcm fact band bor bxor bnot shl shr`. Constants are `pi`, `e`, and
-`tau`. Numbers accept decimal and scientific notation, `0x`, `0o`, `0b`
-prefixes, and single `_` separators between digits, as in `1_000`, `1e-3`,
-`0xff`, or `1e1_0`.
-
-`min` and `max` take any number of arguments. `gcd`, `lcm`, `fact`, and the
-bitwise functions work on 64-bit integers and reject fractional input. Shifts
-are limited to 0 through 63.
-
 ```bash
 calc "2 + 3 * 4"
 calc -p 4 "1/3"
@@ -82,9 +79,6 @@ calc "2**10"
 printf '1+1\n2*3\n' | calc --each
 echo "2^10" | calc --json
 ```
-
-`--json` prints one object per run. A successful result has `expression`,
-`value`, and `display`; a failed evaluation has `expression` and `error`.
 
 ## Notes
 
@@ -100,9 +94,11 @@ the sign follows the dividend. This matches Rust and C. Use
 `f64::signum` returns `1` or `-1` for them, which is not what the mathematical
 sign function means.
 
-Bitwise functions operate on two's complement 64-bit integers. `shr` keeps the
-sign, `bnot(0)` prints `-1`, and results outside the precision of a double are
-rounded, like every other result.
+`min` and `max` take any number of arguments. `gcd`, `lcm`, `fact`, and the
+bitwise functions work on 64-bit integers and reject fractional input, and
+shifts are limited to 0 through 63. Bitwise functions use two's complement, so
+`shr` keeps the sign and `bnot(0)` prints `-1`; results outside the precision of
+a double are rounded, like every other result.
 
 `--base` only accepts finite integer results in the signed 64-bit range. For
 other results it fails rather than silently truncating.
