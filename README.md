@@ -26,6 +26,9 @@ exp sin cos tan asin acos atan hypot floor ceil round trunc sign pow atan2 min
 max gcd lcm fact band bor bxor bnot shl shr`. Constants are `pi`, `e`, and
 `tau`.
 
+`%` is the remainder, so the sign follows the dividend, and the integer
+functions reject fractional input; shifts accept 0 through 63.
+
 Results use IEEE-754 double precision throughout. Output is rounded to 12
 decimal places by default, trailing zeros are removed, and very large or very
 small magnitudes switch to scientific notation, so `0.1 + 0.2` prints `0.3`
@@ -80,34 +83,9 @@ printf '1+1\n2*3\n' | calc --each
 echo "2^10" | calc --json
 ```
 
-## Notes
-
-All positional arguments are joined with spaces before evaluation, so
-`calc 2 + 3` and `calc "2 + 3"` are equivalent. Use `-` or pipe input to read
-the expression from stdin.
-
-`%` is the remainder, not the Euclidean modulus: `-5 % 3` prints `-2`, because
-the sign follows the dividend. This matches Rust and C. Use
-`(a % b + b) % b` for a non-negative result.
-
-`sign(0)` and `sign(-0)` print `0`. IEEE-754 gives both zeros a sign bit and
-`f64::signum` returns `1` or `-1` for them, which is not what the mathematical
-sign function means.
-
-`min` and `max` take any number of arguments. `gcd`, `lcm`, `fact`, and the
-bitwise functions work on 64-bit integers and reject fractional input, and
-shifts are limited to 0 through 63. Bitwise functions use two's complement, so
-`shr` keeps the sign and `bnot(0)` prints `-1`; results outside the precision of
-a double are rounded, like every other result.
-
-`--base` only accepts finite integer results in the signed 64-bit range. For
-other results it fails rather than silently truncating.
-
 ## Config
 
-Optional. Reads `~/.config/calc/config.toml` if present, or
-`%APPDATA%\calc\config.toml` on Windows. Flags override the file; defaults
-apply otherwise.
+**Path:** `~/.config/calc/config.toml`
 
 ```toml
 precision = 12
