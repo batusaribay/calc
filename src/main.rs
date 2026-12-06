@@ -227,6 +227,8 @@ fn parse_args(args: Vec<String>) -> Result<Option<Options>, String> {
                     base = Some(parse_base(value)?);
                 } else if let Some(value) = arg.strip_prefix("-p") {
                     precision = Some(parse_precision(value)?);
+                } else if let Some(value) = arg.strip_prefix("-b") {
+                    base = Some(parse_base(value)?);
                 } else if arg.starts_with("--") {
                     return Err(format!("unknown option `{arg}`"));
                 } else {
@@ -502,6 +504,12 @@ fn lex(source: &str) -> Result<Vec<(Token, usize)>, Error> {
                 let value = number
                     .parse::<f64>()
                     .map_err(|_| Error::new(format!("invalid number `{mantissa}`"), start))?;
+                if !value.is_finite() {
+                    return Err(Error::new(
+                        format!("number `{number}` is out of range"),
+                        start,
+                    ));
+                }
                 tokens.push((Token::Number(value), start));
             }
             c if c.is_ascii_alphabetic() || c == b'_' => {
@@ -1082,6 +1090,13 @@ mod tests {
 
     fn eval(source: &str) -> f64 {
         evaluate(source).unwrap()
+    }
+
+    #[test]
+    fn rejects_literals_that_do_not_fit_an_f64() {
+        assert!(evaluate("1e400").is_err());
+        assert!(evaluate("-1e400").is_err());
+        assert_eq!(eval("1e308"), 1e308);
     }
 
     #[test]
