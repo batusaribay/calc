@@ -455,6 +455,12 @@ fn lex(source: &str) -> Result<Vec<(Token, usize)>, Error> {
                             digits_start,
                         ));
                     }
+                    if !value.is_finite() {
+                        return Err(Error::new(
+                            format!("number `{}` is out of range", &source[start..i]),
+                            start,
+                        ));
+                    }
                     tokens.push((Token::Number(value), start));
                     continue;
                 }
@@ -1096,6 +1102,7 @@ mod tests {
     fn rejects_literals_that_do_not_fit_an_f64() {
         assert!(evaluate("1e400").is_err());
         assert!(evaluate("-1e400").is_err());
+        assert!(evaluate(&format!("0x{}", "f".repeat(300))).is_err());
         assert_eq!(eval("1e308"), 1e308);
     }
 

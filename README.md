@@ -16,7 +16,7 @@ job.
 ## How it works
 
 The expression is lexed and parsed directly to a floating-point result, with
-no AST or intermediate allocation. Precedence follows standard rules: `^`
+no syntax tree. Precedence follows standard rules: `^`
 (right-associative), then unary `+` and `-`, then `*`, `/`, and `%`, then
 binary `+` and `-`, with parentheses to override. Function calls take
 comma-separated arguments and constants are identifiers.
